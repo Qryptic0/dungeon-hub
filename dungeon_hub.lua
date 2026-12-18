@@ -11,6 +11,9 @@
         normal way (the same calls the game's own Q/E keys make), only when ready.
 ]]
 
+-- Only run in this game (safe to keep in an AutoExec folder)
+if game.GameId ~= 9931749389 then return end
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
@@ -1119,6 +1122,7 @@ local function getEnemies()
     local list = {}
     local function scan(folder)
         for _, m in ipairs(folder:GetChildren()) do
+            if not m:IsA("Model") then continue end -- rooms also keep spawn Parts here
             local h = m:FindFirstChildOfClass("Humanoid")
             local r = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
             if h and r and h.Health > 0 and not Players:GetPlayerFromCharacter(m) then
@@ -1138,6 +1142,30 @@ local function getEnemies()
     return list
 end
 
+-- Rooms in play order. The first room that still has its barrier (exit gate) is the
+-- current one; enemies in later rooms are behind barriers and can't be reached yet.
+local function getRoomPlan()
+    local d = workspace:FindFirstChild("dungeon")
+    if not d then return nil end
+    local rooms = {}
+    for _, room in ipairs(d:GetChildren()) do
+        local o = room:FindFirstChild("order")
+        if o and o:IsA("IntValue") then table.insert(rooms, room) end
+    end
+    table.sort(rooms, function(a, b) return a.order.Value < b.order.Value end)
+    for _, room in ipairs(rooms) do
+        if room:FindFirstChild("barrier") then
+            return { room = room, entry = room:FindFirstChild("startPart") }
+        end
+    end
+    local boss = d:FindFirstChild("bossRoom")
+    if boss then
+        local entry = boss:FindFirstChild("startPart") or boss.PrimaryPart or boss:FindFirstChildWhichIsA("BasePart", true)
+        return { room = boss, entry = entry, isBoss = true }
+    end
+    return nil
+end
+
 local function getChar()
     local ch = LocalPlayer.Character
     local hum = ch and ch:FindFirstChildOfClass("Humanoid")
@@ -1148,21 +1176,29 @@ end
 
 -- === WALKER: pathfinding that routes around structures, never teleports ===
 local Walker = {
-    path = PathfindingService:CreatePath({ AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4 }),
-    wps = nil, idx = 0, goal = nil, lastCompute = 0, stuckSince = nil, lastPos = nil,
+    path = PathfindingService:CreatePath({ AgentRadius = 3, AgentHeight = 5.5, AgentCanJump = true, WaypointSpacing = 3 }),
+    wps = nil, idx = 0, goal = nil, lastCompute = 0, stuckSince = nil, lastPos = nil, forcePathUntil = 0, stuckCount = 0,
     rp = RaycastParams.new(),
 }
 Walker.rp.FilterType = Enum.RaycastFilterType.Exclude
 
+-- True only if a character-wide sphere can travel from -> to at feet, waist and head
+-- height without touching anything solid (catches low rubble, steps and props).
 function Walker.clearLine(from, to, ignore)
+    if math.abs(to.Y - from.Y) > 3 then return false end
     Walker.rp.FilterDescendantsInstances = ignore
-    for _, yo in ipairs({ -1.5, 1 }) do
+    local flatTo = Vector3.new(to.X, from.Y, to.Z)
+    local dir = flatTo - from
+    if dir.Magnitude < 0.5 then return true end
+    for _, yo in ipairs({ -1.6, 0, 1.6 }) do
         local a = from + Vector3.new(0, yo, 0)
-        local b = to + Vector3.new(0, yo, 0)
-        local hit = workspace:Raycast(a, b - a, Walker.rp)
-        if hit and hit.Instance.CanCollide then return false end
+        local hit = workspace:Spherecast(a, 1.4, dir, Walker.rp)
+        if hit and hit.Instance.CanCollide and hit.Instance.Transparency < 1 then return false end
+        if hit and hit.Instance.CanCollide and hit.Instance.Name == "barrier" then return false end
     end
-    return math.abs(to.Y - from.Y) < 4
+    -- make sure there is floor under the destination side (no walking off ledges)
+    local down = workspace:Raycast(from + dir * 0.9 + Vector3.new(0, 1, 0), Vector3.new(0, -12, 0), Walker.rp)
+    return down ~= nil
 end
 
 function Walker.ignoreList(ch, extra)
@@ -1183,13 +1219,14 @@ end
 function Walker.reset()
     Walker.wps = nil
     Walker.goal = nil
+    Walker.stuckCount = 0
 end
 
 function Walker.step(target, targetModel)
     local ch, hum, hrp = getChar()
     if not ch then return end
     local now = os.clock()
-    if Walker.clearLine(hrp.Position, target, Walker.ignoreList(ch, targetModel)) then
+    if now > Walker.forcePathUntil and Walker.clearLine(hrp.Position, target, Walker.ignoreList(ch, targetModel)) then
         Walker.wps = nil
         hum:MoveTo(target)
     else
@@ -1221,13 +1258,16 @@ function Walker.step(target, targetModel)
     -- Stuck on a structure: jump and plan a fresh route
     if Walker.lastPos and (hrp.Position - Walker.lastPos).Magnitude < 0.3 and hum.MoveDirection.Magnitude > 0 then
         Walker.stuckSince = Walker.stuckSince or now
-        if now - Walker.stuckSince > 0.8 then
+        if now - Walker.stuckSince > 0.7 then
             hum.Jump = true
             Walker.wps = nil
             Walker.stuckSince = nil
+            Walker.stuckCount += 1
+            Walker.forcePathUntil = now + 3 -- follow the planned route, not a straight line
         end
     else
         Walker.stuckSince = nil
+        if hum.MoveDirection.Magnitude > 0 then Walker.stuckCount = math.max(0, Walker.stuckCount - 0.02) end
     end
     Walker.lastPos = hrp.Position
 end
@@ -1333,14 +1373,28 @@ local watchedEnemies = setmetatable({}, { __mode = "k" })
 local function watchEnemy(e)
     if watchedEnemies[e.h] then return end
     watchedEnemies[e.h] = true
-    e.h.Died:Connect(function()
-        if DQ.farm then DQ.stats.kills += 1 end
+    -- Enemies here can be removed without Died firing, so count the moment health hits 0
+    local counted = false
+    local function count()
+        if not counted and DQ.farm then
+            counted = true
+            DQ.stats.kills += 1
+        end
+    end
+    e.h.HealthChanged:Connect(function(v) if v <= 0 then count() end end)
+    e.h.Died:Connect(count)
+    -- One-hit kills: the server removes the enemy before its health change reaches us.
+    -- Count removals that happen right next to us while farming.
+    local root = e.r
+    e.m.AncestryChanged:Connect(function(_, parent)
+        if parent then return end
+        local _, _, hrp = getChar()
+        if hrp and root and (root.Position - hrp.Position).Magnitude < 25 then count() end
     end)
 end
 
 -- Main farm loop
-task.spawn(function()
-    while not isTornDown do
+DQ.farmTick = function()
         local ch, hum, hrp = getChar()
         if not DQ.farm then
             if DQ.locked then
@@ -1366,17 +1420,44 @@ task.spawn(function()
                 local moving = retreatStep(hrp, enemies)
                 setStatus(string.format("Retreating (%d%% HP)", hpPct))
                 task.wait(moving and 0.1 or 0.3)
-            elseif #enemies == 0 then
-                DQ.locked = nil
-                Walker.reset()
-                hum:MoveTo(hrp.Position)
-                setStatus("No enemies")
-                task.wait(0.4)
             else
+                -- Only enemies we can reach: the current room's, the boss/loose ones, or anything close by
+                local plan = getRoomPlan()
+                local reachable = {}
+                local nearestAny
+                for _, e in ipairs(enemies) do
+                    watchEnemy(e)
+                    local d = (e.r.Position - hrp.Position).Magnitude
+                    if not nearestAny or d < nearestAny then nearestAny = d end
+                    local inCurrent = (not plan) or plan.isBoss or e.m:IsDescendantOf(plan.room)
+                    local loose = workspace:FindFirstChild("enemies") and e.m:IsDescendantOf(workspace.enemies)
+                    if inCurrent or loose or d < 15 then table.insert(reachable, e) end
+                end
+                if #reachable == 0 then
+                    DQ.locked = nil
+                    if plan and plan.entry then
+                        local d = (plan.entry.Position - hrp.Position).Magnitude
+                        if d > 4 then
+                            Walker.step(plan.entry.Position, plan.entry)
+                            setStatus(string.format("Going to %s (%dm)", plan.isBoss and "boss room" or plan.room.Name, d))
+                        else
+                            -- standing in the entrance: step further in to trigger the spawn
+                            Walker.step(plan.entry.Position + plan.entry.CFrame.LookVector * 8, plan.entry)
+                            setStatus("Entering " .. plan.room.Name)
+                        end
+                        task.wait()
+                    else
+                        Walker.reset()
+                        hum:MoveTo(hrp.Position)
+                        setStatus("No enemies")
+                        task.wait(0.4)
+                    end
+                    return
+                end
+                enemies = reachable
                 -- Pick nearest, but stay on the current target unless another is much closer
                 local best, bd
                 for _, e in ipairs(enemies) do
-                    watchEnemy(e)
                     local d = (e.r.Position - hrp.Position).Magnitude
                     if not bd or d < bd then best, bd = e, d end
                 end
@@ -1405,6 +1486,14 @@ task.spawn(function()
                 end
                 task.wait()
             end
+        end
+end
+task.spawn(function()
+    while not isTornDown do
+        local ok, err = pcall(DQ.farmTick)
+        if not ok then
+            warn("[DungeonHub] farm error: " .. tostring(err))
+            task.wait(0.5)
         end
     end
 end)
